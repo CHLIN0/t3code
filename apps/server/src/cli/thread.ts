@@ -511,10 +511,25 @@ export const resolveProject = Effect.fn("cli.thread.resolveProject")(function* (
       detail: `'${identifier}' matches several projects: ${names.join(", ")}. Pass a project id instead.`,
     });
   });
+  // Probe Git on a direct match only when a nested checkout has a .git file.
+  // Stop at the nearest repository or the registered root.
+  const hasNestedGitFile = Effect.fnUntraced(function* (root: string, directory: string) {
+    while (contains(root, directory) && path.relative(root, directory) !== "") {
+      const marker = yield* fileSystem.stat(path.join(directory, ".git")).pipe(Effect.option);
+      if (Option.isSome(marker)) return marker.value.type === "File";
+      directory = path.dirname(directory);
+    }
+    return false;
+  });
   const containing = containingRoots(target, requestedPath);
-  if (resolvedTarget !== undefined && containing.length > 0) {
+  if (
+    resolvedTarget !== undefined &&
+    containing[0] &&
+    !(yield* hasNestedGitFile(containing[0].root, target))
+  ) {
     return yield* selectProject(containing);
   }
+  let direct = containing;
   const containingMatch = containing[0];
   const statIfExists = (value: string) =>
     fileSystem.stat(value).pipe(
@@ -538,21 +553,26 @@ export const resolveProject = Effect.fn("cli.thread.resolveProject")(function* (
     gitDirectory = yield* realPath(existing);
     checkoutTarget = path.join(gitDirectory, path.relative(existing, target));
     if (info.type === "File") gitDirectory = path.dirname(gitDirectory);
-    const canonical = containingRoots(checkoutTarget, requestedPath);
-    if (canonical[0] !== undefined) {
+    direct = containingRoots(checkoutTarget, requestedPath);
+    if (direct[0] !== undefined) {
       // A registration whose own root is absent only matches by spelling; keep it unless the
       // canonical match is closer.
       const depth = (root: string, candidate: string) => {
         const relative = path.relative(root, candidate);
         return relative === "" ? 0 : relative.split(path.sep).length;
       };
-      return containingMatch?.absent &&
-        depth(containingMatch.root, target) <= depth(canonical[0].root, checkoutTarget)
-        ? containingMatch.project
-        : yield* selectProject(canonical);
+      if (
+        containingMatch?.absent &&
+        depth(containingMatch.root, target) <= depth(direct[0].root, checkoutTarget)
+      ) {
+        return containingMatch.project;
+      }
+      if (!(yield* hasNestedGitFile(direct[0].root, gitDirectory))) {
+        return yield* selectProject(direct);
+      }
     }
   }
-  if (containingMatch?.absent) return containingMatch.project;
+  if (!direct[0] && containingMatch?.absent) return containingMatch.project;
 
   const resolveTrackedFolder = Effect.fnUntraced(function* () {
     const depths = yield* Effect.forEach(projects, (project) =>
@@ -584,27 +604,51 @@ export const resolveProject = Effect.fn("cli.thread.resolveProject")(function* (
     return match;
   });
 
-  const listed = yield* listGitCheckouts(gitDirectory).pipe(
-    Effect.flatMap((paths) => Effect.forEach(paths, realPath)),
-    Effect.provide(ProcessRunner.layer),
-  );
+  const checkoutsAt = (directory: string) =>
+    listGitCheckouts(directory).pipe(
+      Effect.flatMap((paths) => Effect.forEach(paths, realPath)),
+      Effect.provide(ProcessRunner.layer),
+    );
+  const listed = yield* checkoutsAt(gitDirectory);
   const ownCheckout = listed
     .filter((checkout) => contains(checkout, checkoutTarget))
     .toSorted((left, right) => right.length - left.length)[0];
-  if (ownCheckout === undefined) return yield* resolveTrackedFolder();
+  const fallback = () => (direct[0] ? selectProject(direct) : resolveTrackedFolder());
+  if (ownCheckout === undefined) return yield* fallback();
+  // A subfolder can be an independent repository inside a listed checkout.
+  // Ask Git there whether it also lists the checkout we are resolving.
+  const belongsToRepo = Effect.fnUntraced(function* (root: string) {
+    if (listed.some((checkout) => path.relative(checkout, root) === "")) return true;
+    if (!listed.some((checkout) => contains(checkout, root))) return false;
+    const peers = yield* checkoutsAt(root);
+    return peers.some((peer) => path.relative(peer, ownCheckout) === "");
+  });
+  const directRoot = direct[0]?.root;
+  if (directRoot && (yield* belongsToRepo(directRoot))) {
+    return yield* selectProject(direct);
+  }
   const relative = path.relative(ownCheckout, checkoutTarget);
   const matches = new Map<ProjectId, (typeof projects)[number]>();
+  const enclosing = new Map<ProjectId, (typeof projects)[number]>();
   for (const checkout of listed) {
     if (checkout === ownCheckout) continue;
     const checkoutMatches = containingRoots(path.join(checkout, relative));
-    const deepestLength = checkoutMatches[0]?.root.length;
+    let deepestLength: number | undefined;
     for (const { project, root } of checkoutMatches) {
-      if (root.length !== deepestLength) break;
-      matches.set(project.id, project);
+      if (deepestLength !== undefined && root.length !== deepestLength) break;
+      if (!contains(checkout, root)) {
+        enclosing.set(project.id, project);
+      } else {
+        // Skip foreign repositories without hiding a shallower valid registration.
+        if (!(yield* belongsToRepo(root))) continue;
+        matches.set(project.id, project);
+      }
+      deepestLength = root.length;
     }
   }
-  const [match, ...others] = matches.values();
-  if (match === undefined) return yield* resolveTrackedFolder();
+  if (matches.size === 0 && direct[0]) return yield* selectProject(direct);
+  const [match, ...others] = (matches.size > 0 ? matches : enclosing).values();
+  if (match === undefined) return yield* fallback();
   if (others.length > 0) {
     const names = [match, ...others].map((project) => `${project.title} (${project.id})`);
     return yield* new ThreadUsageError({

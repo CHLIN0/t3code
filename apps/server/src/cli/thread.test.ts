@@ -1270,6 +1270,62 @@ it.live("resolves a path inside a git worktree of the project's repository to th
     yield* fileSystem.makeDirectory(feature);
     assert.deepStrictEqual(yield* resolveFrom([sample, featureProject], featureWorktree), sample);
 
+    const outer = path.join(root, "outer repo");
+    yield* fileSystem.makeDirectory(outer);
+    yield* git(outer, ["init", "--quiet", "-b", "main"]);
+    const enclosing = project("project-outer", outer);
+    const peer = project("project-peer", worktree);
+    const local = path.join(repo, "local-link");
+    const foreign = path.join(outer, "foreign-link");
+    yield* git(repo, ["worktree", "add", "--quiet", "--detach", local]);
+    yield* git(repo, ["worktree", "add", "--quiet", "--detach", foreign]);
+    const projects = [enclosing, sample];
+    assert.deepStrictEqual(yield* resolveFrom([sample, peer], local), sample);
+    assert.deepStrictEqual(yield* resolveFrom(projects, foreign), sample);
+    assert.deepStrictEqual(yield* resolveFrom(projects, foreign, "pkg/new.ts"), sample);
+    assert.deepStrictEqual(yield* resolveFrom(projects, foreign, enclosing.id), enclosing);
+    assert.deepStrictEqual(yield* resolveFrom(projects, foreign, sample.id), sample);
+    assert.deepStrictEqual(yield* resolveFrom([enclosing], foreign), enclosing);
+    assert.deepStrictEqual(yield* resolveFrom(projects, featureWorktree), sample);
+    const registered = project("project-direct", foreign);
+    assert.deepStrictEqual(yield* resolveFrom([...projects, registered], foreign), registered);
+    if (path.sep === "\\") {
+      const mixed = foreign.toUpperCase().replaceAll("\\", "/") + "/PKG\\index.ts";
+      assert.deepStrictEqual(yield* resolveFrom(projects, root, mixed), sample);
+    }
+    for (const cwd of [foreign, featureWorktree]) {
+      const error = yield* Effect.flip(resolveFrom([...projects, peer], cwd));
+      assert.strictEqual(error._tag, "ThreadUsageError");
+      assert.include(error.message, sample.id);
+      assert.include(error.message, peer.id);
+      assert.notInclude(error.message, enclosing.id);
+    }
+
+    // Physical containment in sample does not make this independent repo a peer.
+    const inner = path.join(repo, "independent");
+    yield* fileSystem.makeDirectory(inner);
+    yield* git(inner, ["init", "--quiet", "-b", "main"]);
+    const independent = project("project-independent", inner);
+    const inside = path.join(inner, "sample-link");
+    yield* git(repo, ["worktree", "add", "--quiet", "--detach", inside]);
+    const both = [independent, sample];
+    assert.deepStrictEqual(yield* resolveFrom(both, inner), independent);
+    assert.deepStrictEqual(yield* resolveFrom(both, inside), sample);
+    assert.deepStrictEqual(yield* resolveFrom(both, featureWorktree, "independent/new.ts"), sample);
+    assert.deepStrictEqual(yield* resolveFrom([...both, nested], inside, "pkg/new.ts"), nested);
+    const shared = yield* Effect.flip(resolveFrom([...both, peer], inside));
+    assert.strictEqual(shared._tag, "ThreadUsageError");
+    assert.include(shared.message, sample.id);
+    assert.include(shared.message, peer.id);
+    assert.notInclude(shared.message, independent.id);
+
+    // A registered package or peer that really belongs to sample keeps precedence.
+    for (const parent of [nested, peer]) {
+      const child = path.join(parent.workspaceRoot, "child-link");
+      yield* git(repo, ["worktree", "add", "--quiet", "--detach", child]);
+      assert.deepStrictEqual(yield* resolveFrom([sample, nested, peer], child), parent);
+    }
+
     // An inherited relative GIT_DIR resolves against Git's cwd, where no repository is.
     vi.stubEnv("GIT_DIR", ".git");
     yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
